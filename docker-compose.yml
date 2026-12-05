@@ -1,0 +1,18 @@
+services:
+  oncall:
+    build: .
+    image: ticket-preview-oncall:latest
+    container_name: ticket-preview-oncall
+    ports:
+      - "8080:8080"
+    environment:
+      # 等待空闲的默认时限（前端每次采集仍可单独指定）
+      PORT: "8080"
+      SNAPSHOT_DIR: "/data/snapshots"
+      FAST_MS: "150"
+      SLOW_MS: "2500"
+    volumes:
+      # 堆快照持久化到宿主机，方便取走用 Chrome DevTools 对比
+      - ./data/snapshots:/data/snapshots
+    init: true
+    restart: unless-stopped

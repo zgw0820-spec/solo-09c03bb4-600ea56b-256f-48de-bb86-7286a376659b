@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>票据预览值班页 · 堆快照采集</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel2: #273449; --line: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --ok: #22c55e; --warn: #f59e0b;
+    --err: #ef4444; --info: #38bdf8; --accent: #6366f1;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; }
+  .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); }
+  .badge.ok { color: var(--ok); border-color: var(--ok); }
+  .badge.busy { color: var(--warn); border-color: var(--warn); }
+  main { padding: 20px 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; max-width: 1280px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+  .kv { display: grid; grid-template-columns: 96px 1fr; gap: 4px 10px; font-size: 13px; }
+  .kv .k { color: var(--muted); }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+  .dot.on { background: var(--ok); } .dot.off { background: var(--err); } .dot.pause { background: var(--warn); }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+    padding: 7px 12px; cursor: pointer; font-size: 13px; }
+  button.secondary { background: var(--panel2); border: 1px solid var(--line); }
+  button.danger { background: #b91c1c; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+  input[type=number] { width: 110px; background: var(--panel2); border: 1px solid var(--line);
+    color: var(--text); border-radius: 8px; padding: 7px 9px; }
+  .snap { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px;
+    padding: 9px 11px; margin-top: 8px; font-size: 12.5px; }
+  .snap a { color: var(--info); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--panel2);
+    border: 1px solid var(--line); color: var(--muted); }
+  .log { grid-column: 1 / -1; }
+  #log { background: #0b1220; border: 1px solid var(--line); border-radius: 8px;
+    height: 240px; overflow: auto; padding: 10px 12px; font: 12px/1.6 ui-monospace, Menlo, Consolas, monospace; }
+  .l-ok { color: var(--ok); } .l-err { color: var(--err); } .l-warn { color: var(--warn); } .l-info { color: var(--info); }
+  .warningbox { grid-column: 1 / -1; background: #422006; border: 1px solid var(--warn);
+    color: #fde68a; border-radius: 10px; padding: 10px 14px; font-size: 13px; display: none; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } .log, .warningbox { grid-column: 1; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎫 票据预览值班页</h1>
+  <span id="globalBadge" class="badge ok">采集空闲</span>
+  <span class="muted">同一时间最多一个进程暂停采集，另一个照常出预览</span>
+</header>
+
+<main>
+  <div id="warnBox" class="warningbox"></div>
+
+  <div class="card" id="card-worker-a"></div>
+  <div class="card" id="card-worker-b"></div>
+
+  <div class="card log">
+    <h2>操作日志 <button class="secondary" id="clearLog">清空</button></h2>
+    <div id="log"></div>
+  </div>
+</main>
+
+<script>
+const $ = (sel) => document.querySelector(sel);
+const logEl = $('#log');
+function log(msg, level = '') {
+  const line = document.createElement('div');
+  if (level) line.className = 'l-' + level;
+  line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+$('#clearLog').onclick = () => (logEl.innerHTML = '');
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, {
+    headers: { 'content-type': 'application/json' }, ...opts,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(data.error || ('HTTP ' + r.status)), { status: r.status, data });
+  return data;
+}
+
+function fmtBytes(n) {
+  if (n == null) return '-';
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1048576).toFixed(2) + ' MB';
+}
+
+function snapBlock(title, s) {
+  if (!s) return `<div class="snap muted">${title}：未采集</div>`;
+  return `<div class="snap">
+    <div><b>${title}</b> <span class="pill">第 ${s.generation} 代实例</span>
+      <span class="muted">${s.at}</span></div>
+    <div class="muted">${s.fileName} · ${fmtBytes(s.bytes)} · 抓取时在途 ${s.inflightAtCapture} 请求</div>
+    <div class="row" style="margin-top:6px">
+      <a href="${s.downloadUrl}" target="_blank"><button type="button" class="secondary">⬇ 下载 .heapsnapshot</button></a>
+    </div>
+  </div>`;
+}
+
+function renderWorker(w) {
+  const s = w.lastStats || {};
+  const st = w.stats || {};
+  const paused = w.paused;
+  const dotCls = !w.online ? 'off' : paused ? 'pause' : 'on';
+  const stateTxt = !w.online ? '离线/重启中' : paused ? `暂停接单（${w.collection || '采集'}）` : '在线接单';
+  const tokenShort = (w.instanceToken || '').slice(0, 8);
+  const needBaseline = w.online && (!w.session.baseline || w.session.baseline.instanceToken !== w.instanceToken);
+  return `
+  <h2><span><span class="dot ${dotCls}"></span>${w.workerId}</span>
+    <span class="pill">gen ${w.generation} · ${tokenShort || '-'}</span></h2>
+  <div class="kv">
+    <span class="k">状态</span><span>${stateTxt}</span>
+    <span class="k">PID / 端口</span><span>${s.pid ?? '-'} / ${w.port ?? '-'}</span>
+    <span class="k">在途请求</span><span><b>${s.inflight ?? 0}</b> 个（并发处理中）</span>
+    <span class="k">累计</span><span>总 ${st.total ?? 0} ｜ 快 ${st.fast ?? 0} ｜ 慢 ${st.slow ?? 0} ｜ 失败 ${st.failed ?? 0}</span>
+    <span class="k">堆已用</span><span>${fmtBytes(s.mem?.heapUsed)}</span>
+    <span class="k">泄漏占位</span><span>${s.leakStoreLength ?? 0} 块 · ${fmtBytes(st.bytesRetained)}</span>
+  </div>
+  ${w.lastError ? `<div class="muted" style="color:var(--err)">${w.lastError}</div>` : ''}
+
+  <div class="row">
+    <button data-act="preview" data-mode="fast" ${paused || !w.online ? 'disabled' : ''}>发快速请求</button>
+    <button data-act="preview" data-mode="slow" ${paused || !w.online ? 'disabled' : ''}>发慢速请求</button>
+    <button class="danger" data-act="restart" ${!w.online ? 'disabled' : ''}>重启进程</button>
+  </div>
+
+  <div class="row">
+    <label class="muted">等待空闲时限(ms)</label>
+    <input type="number" min="1000" max="120000" step="1000" value="${idleMsInput[w.workerId] ?? 10000}" data-role="idle-ms" />
+    <button data-act="collect" data-kind="baseline" ${!w.online ? 'disabled' : ''}>① 抓基线</button>
+    <button data-act="collect" data-kind="review"
+      ${!w.online || needBaseline ? 'disabled' : ''}>② 抓复查</button>
+  </div>
+  ${needBaseline ? '<div class="muted" style="color:var(--warn);margin-top:6px">当前实例尚无基线（或进程已重启），需先抓基线才能抓复查。</div>' : ''}
+  ${snapBlock('基线快照 baseline', w.session.baseline)}
+  ${snapBlock('复查快照 review', w.session.review)}`;
+}
+
+let busy = false;
+// 跨重渲染保留每个进程的等待空闲时限输入，避免每秒刷新把用户输入重置
+const idleMsInput = {};
+function setBusy(on, label) {
+  busy = on;
+  const b = $('#globalBadge');
+  b.className = 'badge ' + (on ? 'busy' : 'ok');
+  b.textContent = on ? label : '采集空闲';
+}
+
+function refresh() {
+  api('/api/status').then((data) => {
+    for (const w of data.workers) {
+      const el = document.getElementById('card-' + w.workerId);
+      if (el) {
+        el.innerHTML = renderWorker(w);
+        const idleInput = el.querySelector('[data-role=idle-ms]');
+        if (idleInput) idleInput.oninput = () => (idleMsInput[w.workerId] = idleInput.value);
+        el.querySelectorAll('button[data-act]').forEach((btn) => {
+          btn.onclick = () => onAction(w.workerId, btn.dataset.act, btn.dataset);
+        });
+      }
+    }
+    const c = data.collection;
+    const warn = $('#warnBox');
+    if (c.workerId) {
+      setBusy(true, `采集中：${c.workerId} / ${c.kind} / ${c.phase}`);
+      warn.style.display = 'block';
+      warn.textContent = `⏳ ${c.workerId} 正在${c.phase === 'waiting-idle' ? '等待在途请求变空闲' : '抓取 V8 堆快照'}，已暂停接单；另一个进程仍可正常生成预览。`;
+    } else {
+      setBusy(false);
+      warn.style.display = 'none';
+    }
+  }).catch((e) => log('状态刷新失败：' + e.message, 'err'));
+}
+
+async function onAction(workerId, act, ds) {
+  if (busy && act === 'collect') return log('已有采集任务进行中，忽略本次操作', 'warn');
+  const card = document.getElementById('card-' + workerId);
+  const idleMs = card.querySelector('[data-role=idle-ms]')?.value || 10000;
+  try {
+    if (act === 'preview') {
+      const r = await api(`/api/workers/${workerId}/preview`, {
+        method: 'POST', body: JSON.stringify({ mode: ds.mode }),
+      });
+      log(`${workerId} ${ds.mode} 预览完成 seq=${r.seq} 耗时${r.workMs}ms heapUsed=${fmtBytes(r.heapUsed)}`, 'ok');
+    } else if (act === 'restart') {
+      const r = await api(`/api/workers/${workerId}/restart`, { method: 'POST' });
+      log(`${workerId} 已重启，新实例 gen=${r.generation} token=${r.instanceToken.slice(0, 8)}…，旧基线已作废`, 'warn');
+    } else if (act === 'collect') {
+      setBusy(true, `采集中：${workerId} / ${ds.kind}`);
+      log(`${workerId} 开始抓 ${ds.kind}，等待空闲时限 ${idleMs}ms（期间暂停接单）…`, 'info');
+      const t0 = Date.now();
+      const r = await api(`/api/workers/${workerId}/collect/${ds.kind}`, {
+        method: 'POST', body: JSON.stringify({ idleTimeoutMs: Number(idleMs) }),
+      });
+      log(`${workerId} ${ds.kind} 完成，用时 ${r.waitedMs}ms，快照 ${r.snapshot.fileName}（${fmtBytes(r.snapshot.bytes)}），已恢复接单`, 'ok');
+    }
+  } catch (e) {
+    log(`${workerId} ${act} 失败：${e.message}（如适用，进程已恢复接单）`, 'err');
+  } finally {
+    refresh();
+  }
+}
+
+refresh();
+setInterval(refresh, 1000);
+log('值班页已加载，两个渲染进程可并发处理快/慢预览请求', 'info');
+</script>
+</body>
+</html>
