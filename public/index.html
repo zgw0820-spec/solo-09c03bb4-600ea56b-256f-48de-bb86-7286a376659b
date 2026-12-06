@@ -53,7 +53,8 @@
 <header>
   <h1>🎫 票据预览值班页</h1>
   <span id="globalBadge" class="badge ok">采集空闲</span>
-  <span class="muted">同一时间最多一个进程暂停采集，另一个照常出预览</span>
+  <span id="capacityBadge" class="badge busy">存活名额 -/-</span>
+  <span class="muted">换代走替身：原实例接单到替身就绪；启动中/退出中都占名额</span>
 </header>
 
 <main>
@@ -108,17 +109,38 @@ function snapBlock(title, s) {
   </div>`;
 }
 
+function restartBlock(w) {
+  const r = w.lastRestart;
+  if (!r) return '<div class="snap muted">尚无换代记录</div>';
+  const okTxt = r.ok ? '<span style="color:var(--ok)">成功</span>' : '<span style="color:var(--err)">失败</span>';
+  const modeTxt = r.mode === 'standby-first' ? '替身先行（有名额）' : '先停后排空（无空缺）';
+  return `<div class="snap">
+    <div><b>最近换代</b> ${okTxt} <span class="pill">${modeTxt}</span>
+      <span class="muted">${r.at}</span>${r.error ? `<div style="color:var(--err)">${r.error}</div>` : ''}</div>
+    <div class="kv" style="margin-top:6px">
+      <span class="k">接手前等待</span><span>${r.waitMs} ms</span>
+      <span class="k">停收时长</span><span>${r.intakeStoppedMs === null || r.intakeStoppedMs === undefined ? '未停收（替身就绪前原实例一直接单）' : r.intakeStoppedMs + ' ms'}</span>
+      <span class="k">存活峰值</span><span>${r.peakAlive} / ${r.capacityMax} 个渲染进程</span>
+      <span class="k">代际变化</span><span>gen ${r.oldGeneration ?? '-'} → gen ${r.newGeneration ?? '-'}</span>
+    </div>
+  </div>`;
+}
+
 function renderWorker(w) {
   const s = w.lastStats || {};
   const st = w.stats || {};
   const paused = w.paused;
+  const restarting = w.restarting;
   const dotCls = !w.online ? 'off' : paused ? 'pause' : 'on';
-  const stateTxt = !w.online ? '离线/重启中' : paused ? `暂停接单（${w.collection || '采集'}）` : '在线接单';
+  const stateTxt = !w.online
+    ? (restarting ? `换代中（${w.restartPhase === 'draining-old' ? '原实例排空中' : '替身启动中'}）` : '离线')
+    : paused ? `暂停接单（${w.collection || '采集'}）` : '在线接单';
   const tokenShort = (w.instanceToken || '').slice(0, 8);
   const needBaseline = w.online && (!w.session.baseline || w.session.baseline.instanceToken !== w.instanceToken);
   return `
   <h2><span><span class="dot ${dotCls}"></span>${w.workerId}</span>
     <span class="pill">gen ${w.generation} · ${tokenShort || '-'}</span></h2>
+  ${w.standby ? `<div class="snap" style="color:var(--info)">替身启动中：gen ${w.standby.generation} · pid ${w.standby.pid ?? '-'} · ${w.standby.online ? '已就绪' : '等待就绪'}</div>` : ''}
   <div class="kv">
     <span class="k">状态</span><span>${stateTxt}</span>
     <span class="k">PID / 端口</span><span>${s.pid ?? '-'} / ${w.port ?? '-'}</span>
@@ -132,7 +154,7 @@ function renderWorker(w) {
   <div class="row">
     <button data-act="preview" data-mode="fast" ${paused || !w.online ? 'disabled' : ''}>发快速请求</button>
     <button data-act="preview" data-mode="slow" ${paused || !w.online ? 'disabled' : ''}>发慢速请求</button>
-    <button class="danger" data-act="restart" ${!w.online ? 'disabled' : ''}>重启进程</button>
+    <button class="danger" data-act="restart" ${restarting ? 'disabled' : ''}>${restarting ? '换代中…' : '重启（平滑换代）'}</button>
   </div>
 
   <div class="row">
@@ -142,9 +164,10 @@ function renderWorker(w) {
     <button data-act="collect" data-kind="review"
       ${!w.online || needBaseline ? 'disabled' : ''}>② 抓复查</button>
   </div>
-  ${needBaseline ? '<div class="muted" style="color:var(--warn);margin-top:6px">当前实例尚无基线（或进程已重启），需先抓基线才能抓复查。</div>' : ''}
+  ${needBaseline ? '<div class="muted" style="color:var(--warn);margin-top:6px">当前实例尚无基线（或进程已换代），需先抓基线才能抓复查。</div>' : ''}
   ${snapBlock('基线快照 baseline', w.session.baseline)}
-  ${snapBlock('复查快照 review', w.session.review)}`;
+  ${snapBlock('复查快照 review', w.session.review)}
+  ${restartBlock(w)}`;
 }
 
 let busy = false;
@@ -159,6 +182,9 @@ function setBusy(on, label) {
 
 function refresh() {
   api('/api/status').then((data) => {
+    const cap = data.capacity || {};
+    const capBadge = $('#capacityBadge');
+    if (capBadge) capBadge.textContent = `存活 ${cap.alive ?? '-'} / 上限 ${cap.max ?? '-'} ｜ 峰值 ${cap.peak ?? '-'}`;
     for (const w of data.workers) {
       const el = document.getElementById('card-' + w.workerId);
       if (el) {
@@ -194,8 +220,11 @@ async function onAction(workerId, act, ds) {
       });
       log(`${workerId} ${ds.mode} 预览完成 seq=${r.seq} 耗时${r.workMs}ms heapUsed=${fmtBytes(r.heapUsed)}`, 'ok');
     } else if (act === 'restart') {
-      const r = await api(`/api/workers/${workerId}/restart`, { method: 'POST' });
-      log(`${workerId} 已重启，新实例 gen=${r.generation} token=${r.instanceToken.slice(0, 8)}…，旧基线已作废`, 'warn');
+      const t0 = Date.now();
+      log(`${workerId} 开始平滑换代…`, 'info');
+      const r = await api(`/api/workers/${workerId}/restart`, { method: 'POST', body: '{}' });
+      const m = r.metrics || {};
+      log(`${workerId} 换代完成（${m.mode === 'standby-first' ? '替身先行' : '先停后排空'}）：gen=${r.generation} token=${r.instanceToken.slice(0, 8)}…，等待 ${m.waitMs}ms、停收 ${m.intakeStoppedMs === null ? '无（未停收）' : m.intakeStoppedMs + 'ms'}、存活峰值 ${m.peakAlive}/${m.capacityMax}，旧快照已作废`, 'warn');
     } else if (act === 'collect') {
       setBusy(true, `采集中：${workerId} / ${ds.kind}`);
       log(`${workerId} 开始抓 ${ds.kind}，等待空闲时限 ${idleMs}ms（期间暂停接单）…`, 'info');

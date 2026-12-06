@@ -11,6 +11,13 @@ services:
       SNAPSHOT_DIR: "/data/snapshots"
       FAST_MS: "150"
       SLOW_MS: "2500"
+      # 渲染进程存活名额：仅允许 2 或 3。
+      # 2 = 无空缺，重启走“先停收→排空旧实例→再起替身”；
+      # 3 = 留一个空缺，重启走“替身先行”，原实例接单到替身就绪（停收窗口为 0）。
+      MAX_ALIVE_RENDERERS: "2"
+      # 旧实例优雅退出的排空硬上限（已接的慢预览要跑完）与替身就绪等待上限
+      DRAIN_TIMEOUT_MS: "120000"
+      READY_TIMEOUT_MS: "10000"
     volumes:
       # 堆快照持久化到宿主机，方便取走用 Chrome DevTools 对比
       - ./data/snapshots:/data/snapshots

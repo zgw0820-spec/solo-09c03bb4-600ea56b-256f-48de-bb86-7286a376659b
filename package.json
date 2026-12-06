@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "票据预览值班页：双渲染进程 + V8 堆快照基线/复查采集",
+  "description": "票据预览值班页：名额受限的渲染进程平滑换代（替身/排空）+ V8 堆快照基线/复查采集",
   "main": "src/main.js",
   "scripts": {
     "start": "node src/main.js",

@@ -13,6 +13,10 @@ const WORKER_ID = process.env.WORKER_ID || 'unknown';
 const SNAPSHOT_DIR = process.env.SNAPSHOT_DIR || '/tmp/snapshots';
 const FAST_MS = Number(process.env.FAST_MS || 150);
 const SLOW_MS = Number(process.env.SLOW_MS || 2500);
+// 优雅退出的排空上限：已接单的预览（含慢请求）必须跑完，超过该上限才强制退出。
+const DRAIN_TIMEOUT_MS = Number(process.env.DRAIN_TIMEOUT_MS || 120_000) || 120_000;
+// 测试注入：exit = 启动后立即退出（不发 ready）；timeout = 启动后永不发 ready（等主进程超时强杀）。
+const FAIL_MODE = process.env.RENDERER_FAIL_MODE || '';
 
 const instanceToken = randomUUID();
 let inflight = 0;
@@ -67,6 +71,12 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (req.method === 'POST' && url.pathname === '/preview') {
+    // 进入优雅退出后立即停收：已接单的继续跑完，新单直接 503（含 keep-alive 连接上的后续请求）。
+    if (shuttingDown) {
+      res.writeHead(503, { 'content-type': 'application/json', connection: 'close' });
+      res.end(JSON.stringify({ ok: false, error: 'renderer is shutting down' }));
+      return;
+    }
     const mode = url.searchParams.get('mode') === 'slow' ? 'slow' : 'fast';
     inflight++;
     stats.total++;
@@ -116,16 +126,45 @@ const server = http.createServer((req, res) => {
 
 server.listen(0, '127.0.0.1', () => {
   const port = server.address().port;
+  // 测试注入：模拟“启动失败”。fail 模式只生效一次，由主进程在该实例上注入，
+  // 后续重试的新进程读不到该环境变量，可正常启动。
+  if (FAIL_MODE === 'exit') {
+    console.error(`[renderer:${WORKER_ID}] 注入失败：启动后立即退出（不发 ready）`);
+    process.exit(1);
+  }
+  if (FAIL_MODE === 'timeout') {
+    console.error(`[renderer:${WORKER_ID}] 注入失败：故意不发 ready，等待主进程超时`);
+    return;
+  }
   process.send({ type: 'ready', port, instanceToken, pid: process.pid, workerId: WORKER_ID });
 });
 
 let shuttingDown = false;
+// 跟踪 keep-alive 连接：排空后立即销毁空闲连接，避免 server.close() 等长连接超时。
+const sockets = new Set();
+server.on('connection', (socket) => {
+  sockets.add(socket);
+  socket.on('close', () => sockets.delete(socket));
+});
 async function gracefulShutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  // 停收新连接，等待所有已接单的预览（含慢预览）跑完。
+  const startedAt = Date.now();
+  while (inflight > 0 && Date.now() - startedAt < DRAIN_TIMEOUT_MS) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (inflight > 0) {
+    console.error(`[renderer:${WORKER_ID}] 排空超时（${DRAIN_TIMEOUT_MS}ms），仍有 ${inflight} 个在途，强制退出`);
+  }
+  try {
+    process.send({ type: 'final-stats', ...publicStats() });
+  } catch {}
+  // 销毁空闲 keep-alive 连接，让 server.close 立即完成；排空超时仍在传输的连接由兜底强退收尾。
+  for (const socket of sockets) socket.destroy();
   server.close(() => process.exit(0));
-  // 兜底：若还有长连接，1.5s 后强制退出，由主进程再保险。
-  setTimeout(() => process.exit(0), 1500).unref();
+  // 兜底：连接收尾再给 2s，之后强制退出。
+  setTimeout(() => process.exit(0), 2000).unref();
 }
 
 process.on('message', async (msg) => {
